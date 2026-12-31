@@ -33,3 +33,7 @@ python mappameret.py "D:\Adatok"
 - A program megjegyzi a már kiszámolt méreteket; ha közben változott valami, frissíteni kell.
 - A több néven is szereplő fájlokat (hard link) többször számolja, ezért a `C:\Windows` nagyobbnak látszhat a valósnál.
 - A legtöbb fájlnál a fájl méretét mutatja, nem a lemezen foglalt helyet. Kivétel a tömörített és a csak felhőben lévő fájl.
+
+## Licenc
+
+[MIT](LICENSE)
