@@ -13,6 +13,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
+from typing import NamedTuple
 
 WINDOWS = os.name == "nt"
 BG, ROW_ALT, HOVER = "#1e1f24", "#24262c", "#343741"
@@ -34,6 +35,14 @@ LINK_TAGS = (0xA0000003, 0xA000000C)  # junction, szimbolikus link
 
 class Cancelled(Exception):
     pass
+
+
+class Item(NamedTuple):
+    """A lista egy sora."""
+    name: str
+    size: int
+    kind: str    # "dir", "file" vagy "link"
+    errors: int  # ennyi olvashatatlan elem volt benne
 
 
 # ---------------------------------------------------------------- méretszámítás
@@ -62,12 +71,15 @@ def file_size(entry, st):
 
 
 def list_dir(path):
-    """(bejegyzések, hibák száma)"""
+    """(bejegyzések, hibák száma) - félbeszakadt olvasásnál is megmarad, ami addig megvolt."""
+    entries = []
     try:
         with os.scandir(path) as it:
-            return list(it), 0
+            for entry in it:
+                entries.append(entry)
     except OSError:
-        return [], 1
+        return entries, 1
+    return entries, 0
 
 
 def dir_size(path, cache, cancel):
@@ -108,6 +120,21 @@ def dir_size(path, cache, cancel):
             frame[3] += 1
 
 
+def check_dir(path):
+    """(a meghajtó gyökere, teljes és foglalt mérete), vagy None, ha nincs ilyen könyvtár.
+
+    Háttérszálon fut: alvó lemeznél vagy kikapcsolt hálózati gépnél sokáig várhat a válaszra.
+    """
+    if not os.path.isdir(long_path(path)):
+        return None
+    root = os.path.splitdrive(path)[0] + os.sep
+    try:
+        total, used, _ = shutil.disk_usage(root)
+    except OSError:
+        total = used = 0
+    return root, total, used
+
+
 def scan(path, cache, cancel, out):
     """Háttérszál: elemenként küldi az eredményt az out sorba."""
     try:
@@ -121,22 +148,23 @@ def scan(path, cache, cancel, out):
             try:
                 st = entry.stat(follow_symlinks=False)
                 if is_link(entry, st):
-                    out.put(("item", (entry.name, 0, "link", 0)))
+                    out.put(("item", Item(entry.name, 0, "link", 0)))
                 elif stat.S_ISDIR(st.st_mode):
                     dirs.append(entry)
                 else:
-                    out.put(("item", (entry.name, file_size(entry, st), "file", 0)))
+                    out.put(("item", Item(entry.name, file_size(entry, st), "file", 0)))
             except OSError:
-                out.put(("item", (entry.name, 0, "file", 1)))
+                out.put(("item", Item(entry.name, 0, "file", 1)))
         for entry in dirs:
             out.put(("current", entry.name))
             size, errors = dir_size(entry.path, cache, cancel)
-            out.put(("item", (entry.name, size, "dir", errors)))
+            out.put(("item", Item(entry.name, size, "dir", errors)))
         out.put(("done", None))
     except Cancelled:
         out.put(("cancelled", None))
     except Exception as exc:
-        out.put(("error", str(exc)))
+        # A strerror a Windows saját szövege ("A hozzáférés megtagadva"), kód és útvonal nélkül.
+        out.put(("error", getattr(exc, "strerror", None) or str(exc)))
 
 
 # ------------------------------------------------------------------ megjelenítés
@@ -152,7 +180,7 @@ def human(size):
 def ratio(size, low, high):
     """0.0 = a legkisebb talált méret, 1.0 = a legnagyobb."""
     if high <= low:
-        return 1.0
+        return 1.0 if high else 0.0  # csupa üres elemnél ne legyen hosszú és piros a csík
     return (size - low) / (high - low)
 
 
@@ -188,8 +216,11 @@ class App(tk.Tk):
         self.state_text = ""
         self.top = 0       # görgetés képpontban
         self.hover = None
+        self.pressed = None  # az első kattintással kijelölt mappa
+        self.answer = None   # a legutóbb kért mappa válasza ide érkezik
+        self.waiting = ""    # erre a mappára várunk
         self.path_var = tk.StringVar()
-        self.status = tk.StringVar(value="Válassz egy könyvtárat a Tallózás gombbal.")
+        self.status = tk.StringVar()
 
         self.font = tkfont.nametofont("TkDefaultFont").copy()
         self.font.configure(size=10)
@@ -204,7 +235,7 @@ class App(tk.Tk):
 
         bar = ttk.Frame(self, padding=8)
         bar.pack(fill="x")
-        self.up_btn = ttk.Button(bar, text="↑ Fel", width=7, command=self.go_up)
+        self.up_btn = ttk.Button(bar, text="↑ Fel", width=7, command=self.go_up, state="disabled")
         self.up_btn.pack(side="left")
         entry = ttk.Entry(bar, textvariable=self.path_var)
         entry.pack(side="left", fill="x", expand=True, padx=6)
@@ -230,11 +261,16 @@ class App(tk.Tk):
         self.canvas.bind("<Configure>", lambda e: self.draw())
         self.canvas.bind("<Motion>", self.on_motion)
         self.canvas.bind("<Leave>", lambda e: self.set_hover(None))
+        self.canvas.bind("<Button-1>", self.on_press)
         self.canvas.bind("<Double-Button-1>", self.on_double)
         # A harmadik gyors kattintás már az új listát érné, és eggyel mélyebbre lépne.
         self.canvas.bind("<Triple-Button-1>", lambda e: None)
         self.canvas.bind("<Button-3>", self.on_menu)
-        self.bind("<MouseWheel>", lambda e: self.scroll_by(-e.delta / 120 * 3 * self.row_h))
+        self.menu = tk.Menu(self, tearoff=False)
+        for widget in (self, self.scroll):
+            widget.bind("<MouseWheel>", lambda e: self.on_wheel(e.delta))
+            if tk.TkVersion >= 9:  # újabb Pythonnal az érintőpad már külön eseményt küld
+                widget.bind("<TouchpadScroll>", self.on_touchpad)
         self.bind("<F5>", lambda e: self.refresh())
         self.bind("<Alt-Up>", lambda e: self.go_up())
         self.bind("<Prior>", lambda e: self.scroll_by(-self.canvas.winfo_height()))
@@ -265,9 +301,31 @@ class App(tk.Tk):
     def open_dir(self, path):
         """Kész, teljes útvonal megnyitása változtatás nélkül: az abspath és a
         strip elrontaná a szóközre vagy pontra végződő mappaneveket."""
-        if not os.path.isdir(long_path(path)):
-            messagebox.showerror("Mappaméret", f"Nincs ilyen könyvtár, vagy nem érhető el:\n{path}")
+        self.answer = answer = queue.Queue()
+        threading.Thread(target=lambda: answer.put(check_dir(path)), daemon=True).start()
+        self.wait_dir(path, answer, 0.2)
+
+    def wait_dir(self, path, answer, timeout=0.0):
+        """Helyi mappánál azonnal megvan a válasz. Ha nincs, az ablak tovább működik,
+        a régi lista megmarad, és tizedmásodpercenként újra megnézzük."""
+        if answer is not self.answer:
+            return  # közben másik mappát kértek
+        try:
+            drive = answer.get(timeout=timeout)
+        except queue.Empty:
+            if self.waiting != path:
+                self.waiting = path
+                self.draw()
+            self.after(100, self.wait_dir, path, answer)
             return
+        self.answer, self.waiting = None, ""
+        if drive:
+            self.start_scan(path, drive)
+        else:
+            self.draw()
+            messagebox.showerror("Mappaméret", f"Nincs ilyen könyvtár, vagy nem érhető el:\n{path}")
+
+    def start_scan(self, path, drive):
         self.cancel.set()
         self.cancel = threading.Event()
         self.queue = queue.Queue()  # a régi szál üzenetei így nem keverednek ide
@@ -275,19 +333,15 @@ class App(tk.Tk):
         self.path_var.set(path)
         self.items, self.top, self.hover = [], 0, None
         self.expected, self.current, self.state_text = 0, "", ""
-        self.update_drive()
+        self.up_btn.configure(state="disabled" if os.path.dirname(path) == path else "normal")
+        self.update_drive(*drive)
         self.set_scanning(True)
         threading.Thread(target=scan, args=(path, self.cache, self.cancel, self.queue),
                          daemon=True).start()
         self.draw()
 
-    def update_drive(self):
+    def update_drive(self, root, total, used):
         """A meghajtó teljes és foglalt mérete, százalékban is."""
-        root = os.path.splitdrive(self.path)[0] + os.sep
-        try:
-            total, used, _ = shutil.disk_usage(root)
-        except OSError:
-            total = 0
         if not total:
             self.drive_var.set(f"Meghajtó: {root}   |   a mérete nem olvasható")
             return
@@ -341,7 +395,7 @@ class App(tk.Tk):
                 elif kind == "error":
                     self.state_text = f"HIBA: {value}"
         if changed:
-            self.items.sort(key=lambda i: (-i[1], i[0].lower()))
+            self.items.sort(key=lambda i: (-i.size, i.name.lower()))
             self.draw()
 
     # --- görgetés és egér
@@ -351,7 +405,16 @@ class App(tk.Tk):
             self.draw()
         else:
             page = self.canvas.winfo_height() if unit == "pages" else self.row_h
-            self.scroll_by(int(amount) * page)
+            self.scroll_by(float(amount) * page)  # az újabb Tk törtszámot is küldhet
+
+    def on_wheel(self, delta):
+        """120 egység, vagyis az egérgörgő egy kattanása, három sor."""
+        self.scroll_by(-delta / 120 * 3 * self.row_h)
+        return "break"  # a görgetősáv fölött a Tk saját görgetése ne adódjon hozzá
+
+    def on_touchpad(self, event):
+        dy = event.delta & 0xFFFF  # az alsó 16 bit a függőleges elmozdulás, előjelesen
+        return self.on_wheel(dy - 0x10000 if dy >= 0x8000 else dy)
 
     def scroll_by(self, pixels):
         self.top += pixels
@@ -371,23 +434,34 @@ class App(tk.Tk):
     def on_motion(self, event):
         self.set_hover(self.row_at(event.y))
 
-    def on_double(self, event):
+    def on_press(self, event):
+        """Számolás közben a két kattintás között átrendeződhet a lista, ezért a dupla
+        kattintás azt a mappát nyitja meg, amelyikre az első kattintás esett."""
         index = self.row_at(event.y)
-        if index is not None and self.items[index][2] == "dir":
-            self.open_dir(os.path.join(self.path, self.items[index][0]))
+        self.pressed = None
+        if index is not None and self.items[index].kind == "dir":
+            self.pressed = os.path.join(self.path, self.items[index].name)
+
+    def on_double(self, event):
+        path, self.pressed = self.pressed, None
+        if path:
+            self.open_dir(path)
 
     def on_menu(self, event):
         index = self.row_at(event.y)
         if index is None:
             return
-        name, _, kind, _ = self.items[index]
-        full = os.path.join(self.path, name)
-        menu = tk.Menu(self, tearoff=False)
-        if kind == "dir":
+        item = self.items[index]
+        full = os.path.join(self.path, item.name)
+        menu = self.menu
+        menu.delete(0, "end")
+        if item.kind == "dir":
             menu.add_command(label="Megnyitás itt", command=lambda: self.open_dir(full))
         if WINDOWS:
+            # Teljes útvonallal: puszta név esetén a Windows előbb az aktuális mappában keresné.
+            explorer = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "explorer.exe")
             menu.add_command(label="Megjelenítés az Intézőben",
-                             command=lambda: subprocess.Popen(f'explorer /select,"{full}"'))
+                             command=lambda: subprocess.Popen(f'"{explorer}" /select,"{full}"'))
         menu.add_command(label="Útvonal másolása",
                          command=lambda: (self.clipboard_clear(), self.clipboard_append(full)))
         menu.tk_popup(event.x_root, event.y_root)
@@ -412,13 +486,13 @@ class App(tk.Tk):
         content = max(len(self.items) * h, 1)
         self.top = max(0, min(self.top, content - height))
         self.scroll.set(self.top / content, min(1, (self.top + height) / content))
-        total = sum(i[1] for i in self.items)
+        total = sum(i.size for i in self.items)
         self.update_status(total)
         if not self.items:
             return
 
         # A linkek nem foglalnak helyet, ezért a skálába nem számítanak bele.
-        sizes = [i[1] for i in self.items if i[2] != "link"] or [0]
+        sizes = [i.size for i in self.items if i.kind != "link"] or [0]
         low, high = min(sizes), max(sizes)
         pad = h // 3
         swatch = h - 2 * pad
@@ -437,8 +511,10 @@ class App(tk.Tk):
             mid = y + h / 2
             fill = HOVER if index == self.hover else ROW_ALT if index % 2 else BG
             c.create_rectangle(0, y, width, y + h, fill=fill, width=0)
-            label = {"dir": "📁 ", "file": "📄 ", "link": "🔗 "}[kind] + name + (" ⚠" if errors else "")
-            c.create_text(name_x, mid, text=self.fit(label, name_w), anchor="w",
+            label = {"dir": "📁 ", "file": "📄 ", "link": "🔗 "}[kind] + name
+            warning = " ⚠" if errors else ""  # a hosszú név rövidül, a jel mindig látszik
+            label = self.fit(label, name_w - self.font.measure(warning)) + warning
+            c.create_text(name_x, mid, text=label, anchor="w",
                           fill=MUTED if kind == "link" else TEXT, font=self.font)
             if kind == "link":
                 c.create_text(width - pad, mid, text="link, nem számít bele", anchor="e",
@@ -455,10 +531,12 @@ class App(tk.Tk):
             c.create_text(width - pad, mid, text=pct, anchor="e", fill=MUTED, font=self.font)
 
     def update_status(self, total):
+        parts = [f"Várakozás a mappára: {self.waiting}"] if self.waiting else []
         if not self.path:
+            self.status.set(parts[0] if parts else "Válassz egy könyvtárat a Tallózás gombbal.")
             return
-        parts = [f"Összesen: {human(total)}", f"{len(self.items)} elem"]
-        errors = sum(i[3] for i in self.items)
+        parts += [f"Összesen: {human(total)}", f"{len(self.items)} elem"]
+        errors = sum(i.errors for i in self.items)
         if errors:
             parts.append(f"⚠ {errors} elem nem olvasható")
         if self.scanning:

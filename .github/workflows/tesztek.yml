@@ -1,0 +1,46 @@
+# A tesztek minden feltöltésnél lefutnak, valódi Windowson is.
+name: tesztek
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:  # kézzel is indítható
+
+permissions:
+  contents: read
+
+concurrency:  # egy ágon csak a legutolsó futás érdekes
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"  # ékezetes szövegek a naplóban
+
+jobs:
+  tesztek:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        # A legrégebbi támogatott Python, a legutolsó Tk 8.6-os, és a legújabb, amely már Tk 9-et hoz.
+        python: ["3.8", "3.13", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Tk és virtuális képernyő (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-tk xvfb
+      - name: Tesztek (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python tests/test_mappameret.py -v
+      - name: Tesztek (Windows)
+        if: runner.os == 'Windows'
+        run: python tests/test_mappameret.py -v
