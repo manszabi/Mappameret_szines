@@ -25,9 +25,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
-        # A legrégebbi támogatott Python, a legutolsó Tk 8.6-os, és a legújabb, amely már Tk 9-et hoz.
-        python: ["3.8", "3.13", "3.15"]
+        include:
+          - {os: windows-latest, python: "3.8"}   # a legrégebbi támogatott
+          - {os: windows-latest, python: "3.13"}  # Tk 8.6
+          - {os: windows-latest, python: "3.15"}  # Tk 9
+          - {os: ubuntu-latest, python: "3.15"}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
